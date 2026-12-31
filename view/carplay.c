@@ -1,4 +1,5 @@
 // Modified for Lysview Dual D05 by Armağan Öztürk on 2026-12-29. See D05-NOTICES.md.
+// Modified 2026-12-31 for CarPlay display handoff. See D05-NOTICES.md.
 /* carplay.c - the phone's CarPlay picture in full view, from the unit's own programs.
  *
  * The unit's DiPO.exe talks to the iPhone. It tells the phone how large the picture may be, puts the H.264 it gets into shared memory
@@ -13,6 +14,7 @@
  * All places and names below were read out of the programs of an IHU 3.2. Before anything is written, the code of the running DiPO.exe
  * is compared with those by a checksum; with any other, this does nothing. */
 #include "unit.h"
+#include "handoff.h"
 #include "h264.h"
 
 volatile int carplay_link, carplay_size, carplay_live, carplay_x, carplay_y, carplay_w, carplay_h;
@@ -268,12 +270,20 @@ static int look(void)                                  /* 0: DiPO.exe is not the
   is.settings = client ? word(client + 0x3C) : 0; is.told = told_screen(client);
   if (is.settings) is.settings += 0x60;
   is.screen = word(SCREEN); is.input = word(INPUT);
-  is.session = word(SESSION); is.status = word(STATUS); carplay_busy = is.status != SAID_MEDIA && is.status != SAID_CARPLAY && is.status < SAID_OTHER; is.owner = is.screen ? word(is.screen + 0x1C) : 0;
+  is.session = word(SESSION);
+  int phone = is.session == 3 || is.session == 4;
+  /* Zero is also CAMERA or OWNER_CAR. Never interpret a failed read as either. */
+  if (!peek(STATUS, &is.status, 4) || is.status > SAID_OTHER) is.status = SAID_OFF;
+  if (!is.screen || !peek(is.screen + 0x1C, &is.owner, 4)) {
+    is.owner = 0;
+    /* A missing phone surface must not hide a valid disconnected dashboard. */
+    if (phone) is.status = SAID_OFF;
+  }
+  carplay_busy = is.status != SAID_MEDIA && is.status != SAID_CARPLAY && is.status < SAID_OTHER;
   peek(STREAM, &stream, 1); is.stream = stream;
   if (guarded && !is.stream && (player_gets == ALL || !*guarded)) player_gets = FIRST;
   if (told[0] != is.session || told[1] != is.status || told[2] != is.owner || told[3] != is.stream)
     LOG("[car] iPhone %u, on the screen %u, owner %u, stream %u", told[0] = is.session, told[1] = is.status, told[2] = is.owner, told[3] = is.stream);
-  int phone = is.session == 3 || is.session == 4;
   static int refused;                                  /* then the page says that it is out of reach */
   int size = refused ? 0 : sizes();
   if (size < 0) refused = 1;
@@ -579,16 +589,38 @@ static void speed(u32 now)
   from = now | 1; came_then = count.pictures; decoded_then = decoded_now; drawn_then = screen_drawn; least = room;
 }
 
+static HvBox journal;
+int carplay_handoff(HvEvent *out) { return hv_recv(&journal, out); }
+
+/* Last-moment veto. An intervening camera/media transition must cancel a
+ * pending automatic UI action even between worker polls. A failed status
+ * read returns zero and therefore also vetoes. This cannot make an OS
+ * window grant atomic with the check. No writes from the UI thread. */
+int carplay_confirm(const HvEvent *expected)
+{
+  HvEvent e;
+  return carplay_link == LINK_PHONE && !carplay_busy &&
+         expected->mode == HV_BACK && word(STATUS) == SAID_CARPLAY &&
+         hv_recv(&journal, &e) && e.mode == HV_BACK &&
+         e.epoch == expected->epoch && e.back_at == expected->back_at &&
+         GetTickCount() - e.sampled <= HV_FRESH;
+}
+
 static DWORD worker(void *unused)
 {
   u32 looked = 0, listed = 0, changed = 0, since = 0, tries = 0, decoded = 0, decoded_at = 0, given = 0, reported = 0;
   int ready = 0, state = 0, lent = 0;                  /* lent: the menu took the screen from our picture */
+  HvGrace grace = {0};
+  HvEvent event = {0};
+  u32 previous = 0;
+  int observed = 0, attempted = 0;
   (void)unused;
   touch_stack(8);
   for (;; Sleep(ready ? 4 : 100)) {
     u32 now = GetTickCount();
     if (trying && (ending || (int)(now - trying) > SETTLE_MS)) { trying = 0; DeleteFileW(kept(L"full-try")); }
     if (ending) {                                      /* the unit's own CarPlay page comes next, perhaps: it needs the unit's size */
+      hv_update(&event, now, HV_INVALID); hv_send(&journal, &event);
       if (ready && carplay_size && look()) { if (is.told) set_told(0); set_settings(0); }
       ending = 2;
       if (state) end_live(LIVE_NO);
@@ -596,7 +628,18 @@ static DWORD worker(void *unused)
     }
     if (ready && now - listed > 2000) { listed = now; programs(); }
     int go = wanted && full;
-    if (now - looked >= (state || lent || !ready ? 40u : 250u)) {
+    /* Keep watching a recent collapse, even when it precedes
+     * CAMERA. A hint can only schedule a full, checked observation. */
+    int late = observed && now - previous >= 30u;
+    previous = now; observed = ready;
+    int watch = hv_grace(&grace, now, state && !full && carplay_live == LIVE_YES && carplay_link == LINK_PHONE);
+    if (event.mode == HV_BACK && now - event.back_at > HV_QUIET + HV_NOTIFY) {
+      lent = 0; hv_update(&event, now, HV_NONE); hv_send(&journal, &event);
+    }
+    int tracking = watch || lent || event.mode == HV_BUSY || event.mode == HV_PENDING;
+    int sampled = 0;
+    if (now - looked >= (state || tracking || !ready ? 40u : 250u) ||
+        (ready && tracking && (late || word(STATUS) != is.status))) {
       looked = now;
       static u32 searched;
       if (!ready) {
@@ -611,14 +654,43 @@ static DWORD worker(void *unused)
         continue;
       }
       if (!look()) {
+        grace.armed = 0; hv_update(&event, now, HV_INVALID); hv_send(&journal, &event);
+        lent = 0;  /* Never inherit a handoff from a lost process. */
         LOGE("[car] DiPO.exe has ended");
         map_gone();
         calls = 0; taken = 0; ready = 0; carplay_busy = 0; area_was[2] = 0; player_gets = ALL; carplay_link = LINK_NONE; carplay_size = holds = 0;      /* its handle stays open: the other thread may be using it */
         if (state) { state = 0; end_live(LIVE_NO); }
         continue;
       }
+      sampled = 1;
     }
     if (!ready) continue;
+    int overlay = is.status == SAID_CAMERA || is.status == SAID_CALL || is.status == SAID_POPUP;
+    int event_at_risk = lent && !taken;
+    int invalid = carplay_link != LINK_PHONE || is.status == SAID_OFF || is.status > SAID_OTHER ||
+                  (state && full && !wanted) ||
+                  ((lent || event.mode == HV_BUSY || event.mode == HV_PENDING || event.mode == HV_BACK) &&
+                   (is.status == SAID_MEDIA || is.status == SAID_OTHER));
+    int overdue = late || (sampled && GetTickCount() - now >= 30u);
+    int expired = lent && is.status == SAID_CARPLAY &&
+                  ((overdue && is.owner != OWNER_PHONE) ||
+                   (event.mode == HV_PENDING && now - event.busy_at > HV_NOTIFY) ||
+                   (event.mode == HV_BACK && is.owner != OWNER_PHONE));
+    if (invalid || expired) {
+      grace.armed = 0; lent = 0;
+      hv_update(&event, now, HV_INVALID); hv_send(&journal, &event);
+      /* Do not re-enter via the ordinary timed retry on an expired handoff. */
+      if ((expired || (invalid && event_at_risk)) && state) { wanted = state = 0; end_live(LIVE_NO); continue; }
+    } else if (sampled) {
+      if (overlay && (taken || lent || watch)) {
+        attempted = 0; lent = 1; grace.armed = 0; hv_update(&event, now, HV_BUSY);
+      } else if (lent && is.status == SAID_CARPLAY) {
+        /* Require readback on a later observation. Never publish success
+         * solely from a write or a stale pre-stall snapshot. */
+        hv_update(&event, now, is.owner == OWNER_PHONE && is.stream ? HV_BACK : HV_PENDING);
+      } else hv_update(&event, now, HV_NONE);
+      hv_send(&journal, &event);
+    }
     map_beat(now, (int)is.session);
     static int opened;
     if (!opened && carplay_link == LINK_PHONE) { opened = 1; open_ring(); }
@@ -626,9 +698,14 @@ static DWORD worker(void *unused)
      * without being asked, and as it notes the screen as the car's, it would make the menu open its own CarPlay page, which ends this one and
      * stays black. So it is noted as the phone's, as in take(), and the new stream, which begins with a key picture, is simply shown. This
      * also where the camera has pushed the app aside: it comes back (shell.cpp, comeBack). */
-    if (lent && !taken && is.status == SAID_CARPLAY && is.owner == OWNER_CAR && is.screen && poke_word(is.screen + 0x1C, OWNER_PHONE)) {
-      LOG("[car] the phone gets its screen back by itself: noted before the menu is asked for its own page");
-      is.owner = OWNER_PHONE;
+    if (sampled && lent && event.mode == HV_PENDING && !attempted && !taken &&
+        is.status == SAID_CARPLAY && is.owner == OWNER_CAR && is.screen) {
+      attempted = 1;
+      if (word(STATUS) == SAID_CARPLAY && GetTickCount() - now < 30u &&
+          poke_word(is.screen + 0x1C, OWNER_PHONE)) {
+        LOG("[car] return noted; waiting for confirmation");
+        is.owner = OWNER_PHONE;
+      }
     }
     if (!state) {
       if (!carplay_busy && is.status != SAID_CARPLAY) lent = 0;
@@ -644,14 +721,14 @@ static DWORD worker(void *unused)
 
     if (taken && is.status != said) {                  /* the menu shows something else: a call, the camera, a message. It has taken the screen back itself */
       LOG("[car] the menu now says %u, it said %u", is.status, said);
-      taken = 0; tries = 0; changed = now; lent = lent || carplay_busy;
+      taken = 0; tries = 0; changed = now; lent = lent || (overlay && !invalid);
     }
     if (!taken && lent && is.status == SAID_CARPLAY && is.owner == OWNER_PHONE && is.stream && !need_key && !lost) {      /* see above */
       LOG("[car] the picture is here again");
       taken = 1; said = SAID_CARPLAY; since = now; decoded = __atomic_load_n(&video_pictures, __ATOMIC_SEQ_CST); decoded_at = now; given = count.pictures;
     }
     /* if the menu said "CarPlay" last and this page is there all the same for three seconds, that is out of date */
-    if (!taken && (is.status == SAID_MEDIA || is.status == SAID_OTHER ? now - changed > 500 : is.status == SAID_CARPLAY && now - changed > 3000)) {
+    if (!taken && event.mode != HV_PENDING && (is.status == SAID_MEDIA || is.status == SAID_OTHER ? now - changed > 500 : is.status == SAID_CARPLAY && now - changed > 3000)) {
       if (is.status == SAID_CARPLAY && is.stream && is.owner >= OWNER_PHONE) {      /* a stream whose beginning is gone: it has to end first */
         LOG("[car] the phone sends already: from the beginning, please");
         lent = 0; changed = now;

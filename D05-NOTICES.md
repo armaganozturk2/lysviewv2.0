@@ -32,3 +32,9 @@ The original application and D05 modifications to the application are distribute
 Changes cover the dashboard, package definition, application version, session lifetime, video buffers, decoder shutdown and redraw handling. New files include validation helpers, test sources, pinned build dependencies and vehicle evidence. See the [complete release diff](https://github.com/armaganozturk2/lysviewv2.0/compare/517243def330949964a091ffeaaa52421f356426...d3e1165efaa0a7013b4677c569ec96087168b166).
 
 The upstream notices also describe Auto.exe, BearSSL and a CA bundle. D05 excludes the optional Android Auto and browser applications and their CA bundle. The FFmpeg decoder remains in use for the cluster map.
+
+## CarPlay handoff changes for review, 31 December 2026
+
+This AI-assisted follow-up modifies `view/carplay.c`, `view/shell.cpp` and `qml/main.qml`, and adds `view/handoff.h` and the host tests `tests/handoff.py`, `tests/handoff_worker.c` and `tests/handoff_layout.cpp`. It builds on [JasonPanhz's timing observations and polling suggestion](https://github.com/Zephyre195/lysviewv2.0/issues/14#issuecomment-8239824637) for 2.1.0. The changes here target the D05 branch. The published D05 package and the vehicle observations above predate this work.
+
+Run `python3 tests/handoff.py` from the source root with C11 and C++17 compilers and AddressSanitizer/UndefinedBehaviorSanitizer. The test supplies a virtual clock, phone and system UI. It cannot establish vehicle camera priority, decoder behavior on the unit or a fix for the reported head-unit restart.

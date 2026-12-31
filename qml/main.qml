@@ -1,4 +1,5 @@
 // Modified for Lysview Dual D05 by Armağan Öztürk on 2026-12-29. See D05-NOTICES.md.
+// Modified 2026-12-31 for CarPlay display handoff. See D05-NOTICES.md.
 // Lysview Dual 2.0.2-D05, private offline stability-review build.
 //
 // The window covers all 768 x 1024 pixels, see-through; view/shell.cpp sets the properties below. 748 x 856 of it are the app's in
@@ -66,7 +67,7 @@ Item {
 
     property bool large: size === 1 || size === 2 // what is wanted
     property bool full: layoutState === 4
-    property bool showing: full && live === 2
+    property bool showing: full && live === 2 && pictureHeight > 0
     property date now: new Date()
     Timer { interval: 2000; repeat: true; triggeredOnStart: true; running: true; onTriggered: plane.now = new Date() }
 

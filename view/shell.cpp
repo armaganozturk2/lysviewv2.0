@@ -1,4 +1,5 @@
 // Modified for Lysview Dual D05 by Armağan Öztürk on 2026-12-29. See D05-NOTICES.md.
+// Modified 2026-12-31 for CarPlay display handoff. See D05-NOTICES.md.
 /* shell.cpp - the app's dealings with the unit's HMI: where on the screen it may draw, and when. Also what goes
  * between the page (qml/) and the rest: the buttons, and how things stand.
  *
@@ -7,6 +8,7 @@
  * Built with ihu/toolchain.py and no Qt headers, so the object that receives Qt signals has its
  * meta-object written out by hand below (what moc would generate for a class with a signal and eight slots). */
 #include "view.h"
+#include "handoff.h"
 #include "web.h"
 #include "draw_watch.h"
 #include "../auto/link.h"
@@ -178,6 +180,8 @@ public:
 
   void onFull()
   {
+    if (carplay_busy || changing) return;
+    if (!returning.open) returning.requested = 0;
     LOG("[view] full screen asked for");
     opened = 0;
     if (sysui) sysui->requestFullScreenView();
@@ -190,7 +194,10 @@ public:
     int what = *(int *)a[1], v = *(int *)a[2];
     if (what < WEB_CHAR || (what >= 20 && what < 60 && what != 40)) LOG("[view] button %d, %d", what, v);      /* not what is typed */
     if (what == 1) carplay_resize(v);
-    else if (what == 2) carplay_show(v);
+    else if (what == 2) {
+      if (!v && last.layoutState == 4) returning.open = 0;
+      carplay_show(v);
+    }
     else if (what == 3) carplay_press();
     else if (what == 7 && v >= 0 && v <= KINDS) map_set(v > 0, v ? v - 1 : map_kind);
     else if (what == 8) { car_normal(); beats = 0; }
@@ -218,18 +225,53 @@ public:
   }
 
   /* The window covers the whole screen and stays there; the app moves inside it (qml/main.qml). */
+  // A window grant can arrive after the car retakes the screen.
+  // Recheck the exact event that justified our auto-request before showing
+  // any QML, including the dashboard when there is no phone picture.
+  bool canPresent(int target)
+  {
+    if (carplay_busy) return false;
+    if (target != 4 || !returning.requested) return true;
+    HvEvent e;
+    return returning.open && !changing &&
+           GetTickCount() - returning.request_at <= HV_NOTIFY &&
+           carplay_handoff(&e) && e.epoch == returning.epoch &&
+           e.back_at == grantStamp && carplay_confirm(&e);
+  }
+
   void applyLayout()
   {
     if (!sysui) return;
     SystemUI_LayoutInfo l = sysui->getWidgetAttribute();
+    // A poll between willSet and didSet can already see the target.
+    // Keep the request pending until the settled layout can be checked.
+    if (l.layoutState == 4 && returning.requested && changing) {
+      render(false);
+      return;
+    }
+    if (l.layoutState == 4 && returning.requested && !canPresent(4)) {
+      rejectedGrant = true; returning.open = 0; opened = 0;
+      render(false);
+      return;
+    }
+    if (rejectedGrant && l.layoutState != 4) {
+      rejectedGrant = false; returning.requested = 0;
+    }
     int now = l.layoutState == 2 ? 1 : 2;
     if (described != now) { described = now; describe(sysui, now == 1); }
     if (changing && l.layoutState != 3 && l.layoutState != 4) return;      /* on its way out: as it is until onDid */
     if (l.x != last.x || l.y != last.y || l.width != last.width || l.height != last.height || l.secondaryY != last.secondaryY || l.layoutState != last.layoutState) {
       /* opened, from the menu or by its tile: on to full view by itself. The home button takes it from 4 to 3, and there it stays, or there were no way out */
       if (l.layoutState != 3) opened = 0;
-      else if (last.layoutState != 3 && last.layoutState != 4) opened = GetTickCount() | 1;
-      if (last.layoutState == 4 && l.layoutState != 4) { left = GetTickCount() | 1; left_live = carplay_live > 0; pushed = asked_back = false; }
+      else if (!returning.open && last.layoutState != 3 && last.layoutState != 4) opened = GetTickCount() | 1;
+      if (last.layoutState == 4 && l.layoutState != 4) {
+        HvEvent e;
+        returning.open = returning.requested = 0;
+        if (carplay_handoff(&e)) hv_arm(&returning, &e, GetTickCount(),
+             carplay_live == LIVE_YES && carplay_link == LINK_PHONE);
+      }
+      // Publish collapse before QML synchronously emits command(2,0).
+      if (last.layoutState == 4 && l.layoutState != 4) carplay_full(0);
       last = l;
       LOG("[view] layout x=%d y=%d w=%d h=%d free from %d,%d state=%u", l.x, l.y, l.width, l.height, l.secondaryX, l.secondaryY, l.layoutState);
       place(l);
@@ -249,7 +291,7 @@ public:
   {
     bool full = last.layoutState == 4;
     carplay_full(full);
-    shown = full && carplay_live == LIVE_YES ? carplay_w * 4096 + carplay_h : 0;
+    shown = full && carplay_live == LIVE_YES && carplay_w > 0 && carplay_h > 0 ? carplay_w * 4096 + carplay_h : 0;
     bool web = full && !shown && web_open && web_state >= WEB_LOADING;
     bool android = android_picture();
     web_shown = web; android_shown = android;
@@ -270,12 +312,11 @@ protected:
     if (e->timerId() == beat) { onBeat(); return; }
     applyLayout();
     /* shown for two seconds and nothing drawn: the window is hidden and shown again, which brought the first frame of SPAppstore's early versions */
-    if (allowed && !frames && ++blank % 8 == 0) {
+    if (allowed && !frames && canPresent(last.layoutState) && ++blank % 8 == 0) {
       LOG("[view] no frame drawn yet: the window is shown again");
       view->window()->hide();
       screen_refresh();
-      view->window()->show();
-      view->window()->requestActivate();
+      presentWindow();
       if (blank < 40) ticks = 24;
     }
     if (--ticks <= 0 && timer) { killTimer(timer); timer = 0; LOG("[view] settled: state %u, %u frames drawn", last.layoutState, frames); }
@@ -290,10 +331,16 @@ private:
 #endif
   void onBeat()
   {
-    if (shown != (last.layoutState == 4 && carplay_live == LIVE_YES ? carplay_w * 4096 + carplay_h : 0)) show();
+    if (allowed && last.layoutState == 4 && returning.requested && !canPresent(4)) {
+      if (!changing) { rejectedGrant = true; returning.open = 0; }
+      render(false);
+    }
+    if (shown != (last.layoutState == 4 && carplay_live == LIVE_YES && carplay_w > 0 && carplay_h > 0 ? carplay_w * 4096 + carplay_h : 0)) show();
     if (!__atomic_load_n(&video_came, __ATOMIC_SEQ_CST)) onPicture();      /* only where its signal could not be connected */
-    if (opened && allowed && !changing && GetTickCount() - opened >= OPEN_MS) onFull();
+    if (opened && (carplay_busy || returning.open)) opened = 0;
+    if (opened && allowed && !changing && (int)(GetTickCount() - opened) >= OPEN_MS) onFull();
     if (beats++ % 20) return;
+    retryTile();
     comeBack();
 #ifndef CARPLAY_ONLY
     // Diagnostic only. Silence can also mean the phone is showing a static scene.
@@ -324,8 +371,26 @@ private:
     if (!timer) timer = startTimer(250, Qt::CoarseTimer);
   }
 
+  // An overlay can outlast watch(). Only unhide a still-granted tile.
+  // Never request full view or reuse a provisional/denied grant here.
+  void retryTile()
+  {
+    if (!sysui || timer || !loaded || allowed || changing || carplay_busy ||
+        rejectedGrant || (returning.open && returning.requested) || last.layoutState != 3) return;
+    if (sysui->getWidgetAttribute().layoutState == 3) render(true);
+  }
+
+  void presentWindow()
+  {
+    if (!canPresent(last.layoutState)) { allowed = false; view->window()->hide(); return; }
+    view->window()->show();
+    if (!canPresent(last.layoutState)) { allowed = false; view->window()->hide(); return; }
+    view->window()->requestActivate();
+  }
+
   void render(bool on)
   {
+    if (on && !canPresent(last.layoutState)) on = false;
     if (on == allowed || (on && !loaded)) return;
     allowed = on;
     LOG("[view] window %s", on ? "shown" : "hidden");
@@ -335,8 +400,7 @@ private:
       if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
     }
     screen_refresh();
-    view->window()->show();
-    view->window()->requestActivate();
+    presentWindow();
   }
 
   QIVIBuiltInSystemUI *sysui;
@@ -349,19 +413,28 @@ private:
   {
     static const unsigned after[3] = { 200, 2000, 7000 };      /* ms */
     unsigned now = GetTickCount();
-    bool full = last.layoutState == 4, small = last.layoutState == 2 || last.layoutState == 3;
-    if (full && by_car) {
+    bool full = last.layoutState == 4;
+    HvEvent e;
+    bool valid = carplay_handoff(&e);
+    bool blocked = !valid || (!allowed && last.layoutState == 4) || changing || carplay_busy ||
+                   e.mode == HV_BUSY || e.mode == HV_PENDING;
+    if (full && by_car && !blocked) {
       by_car = false;
       if (GetFileAttributesW(live_mark()) != 0xFFFFFFFFu) { LOG("[view] CarPlay was open when the car was left: again"); keep_mark(L"live", 0); carplay_show(1); }      /* the mark comes back with the picture: a start that goes wrong is not repeated */
     }
-    if (full && left) {
-      if (pushed && left_live) { LOG("[view] back in full view, CarPlay too"); carplay_show(1); }
-      left = 0;
+    if (valid && returning.open) {
+      int action = hv_step(&returning, &e, now, last.layoutState, changing,
+                           blocked || carplay_link != LINK_PHONE);
+      if (action != HV_WAIT && !carplay_confirm(&e)) returning.open = 0;
+      else if (action == HV_ASK) { grantStamp = e.back_at; onFull(); }
+      else if (action == HV_SHOW && !carplay_busy &&
+               (!returning.requested || e.back_at == grantStamp)) {
+        returning.requested = 0;
+        carplay_show(1);
+      }
+    } else if (!blocked && by_car && last.layoutState == 2 && asks < 3 && now - born >= after[asks]) {
+      asks++; onFull();
     }
-    if (carplay_busy) { if (left) pushed = true; free_since = now; }
-    else if (left && !pushed) { if (now - left > 2000) left = 0; }      /* it was somebody's wish */
-    else if (left && small && !changing && !asked_back && now - free_since >= 1000) { asked_back = true; LOG("[view] what had pushed the app aside is over:"); onFull(); }
-    else if (by_car && last.layoutState == 2 && !changing && asks < 3 && now - born >= after[asks]) { asks++; LOG("[view] started by the car, time %d:", asks); onFull(); }
     bool on = full && carplay_live == LIVE_YES;
     if (!by_car && on != noted) { noted = on; keep_mark(L"live", on); }
   }
@@ -375,9 +448,12 @@ private:
   bool web_open = false, web_shown = false;            /* the browser's page is open; its picture is on the screen */
   int web_height = 0;
   enum { OPEN_MS = 600 };                              /* the unit is still moving things until then; by hand it was never faster */
-  unsigned left = 0, free_since = 0, born = GetTickCount();      /* see comeBack() */
+  HvUi returning = {};
+  unsigned grantStamp = 0;
+  bool rejectedGrant = false;
+  unsigned born = GetTickCount();      /* see comeBack() */
   int asks = 0;
-  bool left_live = false, pushed = false, asked_back = false, noted = false;
+  bool noted = false;
 public:
   bool by_car = false;
 private:
