@@ -1,5 +1,9 @@
 # Lysview Dual D05
 
+**[Install D05 or SensusCarPlay Clean Map CM1 through Homebrew](https://github.com/armaganozturk2/Volvo-Sensus-Apps)** · [Türkçe kurulum](https://github.com/armaganozturk2/Volvo-Sensus-Apps/blob/main/docs/TR.md)
+
+In **Homebrew → Repositories → Add repository**, enter `armaganozturk2/Volvo-Sensus-Apps`. Choose **Lysview 2.0.2-D05** or **SensusCarPlay 1.0.17-beta-cm1**. The shared catalogue includes our XC60 observations, CM1 Mac tests and [credits to klusekP, Zephyre195 and the community](https://github.com/armaganozturk2/Volvo-Sensus-Apps#credits-and-source).
+
 **Full-screen Apple CarPlay and instrument cluster navigation for Volvo Sensus**
 
 ![Experimental](https://img.shields.io/badge/D05-experimental-b45309) ![Tested hardware](https://img.shields.io/badge/tested_on-IHU_3.2-245681) ![Connection](https://img.shields.io/badge/CarPlay-wired_only-176b51)
@@ -113,7 +117,9 @@ The initial Homebrew procedure may involve a Gracenote prompt and a 4–5 minute
 
 ## Install D05
 
-**Use the [D05 release](https://github.com/armaganozturk2/lysviewv2.0/releases/tag/v2.0.2-D05).** Neither the upstream repository nor the historical catalogue and ZIP files retained here provide a D05 Homebrew feed. The archived packages are original builds.
+**Online installation** — Add [Volvo Sensus Apps](https://github.com/armaganozturk2/Volvo-Sensus-Apps) in Homebrew and select **Lysview 2.0.2-D05**. If you already have Lysview from another repository, select **Volvo Sensus Apps** beside the app and confirm the version before switching. The historical catalogue in this source repository still lists the original builds.
+
+**USB installation** — Follow the steps below using the [D05 release](https://github.com/armaganozturk2/lysviewv2.0/releases/tag/v2.0.2-D05).
 
 ### 1. Check the file
 
